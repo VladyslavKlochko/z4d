@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Z4D1 Preview Demo</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #f1f5f9; font-family: system-ui, sans-serif; overflow: hidden; }
+  #bar { position: fixed; top: 12px; left: 12px; z-index: 10; background: rgba(15,23,42,0.88); color: #f8fafc; padding: 8px 12px; border-radius: 8px; font-size: 13px; display: flex; gap: 10px; align-items: center; }
+  #bar input { color: #e2e8f0; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.173.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.173.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="bar">
+  <strong>Z4D1 Demo</strong>
+  <button id="b1">WaterBottle</button>
+  <button id="b2">DamagedHelmet</button>
+  <button id="b3">CesiumMilkTruck</button>
+  <input id="file" type="file" accept=".z4d">
+  <span id="status">Drop or select a .z4d file</span>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { Z4DLoader } from '../src/Z4DLoader.js';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xe8dfd1);
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+
+const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.01, 500);
+camera.position.set(0, 1.5, 4);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+
+const loader = new Z4DLoader();
+let current = null;
+
+async function showBuffer(buf, label) {
+  const grp = await loader.parse(buf);
+  if (current) scene.remove(current);
+  current = grp;
+  scene.add(grp);
+  const box = new THREE.Box3().setFromObject(grp);
+  const center = box.getCenter(new THREE.Vector3());
+  const size = box.getSize(new THREE.Vector3()).length() || 1;
+  controls.target.copy(center);
+  camera.position.copy(center).add(new THREE.Vector3(size * 0.8, size * 0.5, size * 1.1));
+  camera.near = size * 0.01;
+  camera.far = size * 50;
+  camera.updateProjectionMatrix();
+  document.getElementById('status').textContent = `Loaded ${label} (${(buf.byteLength / 1024).toFixed(1)} KB)`;
+}
+
+document.getElementById('b1').onclick = async () => showBuffer(await (await fetch('./samples/WaterBottle.z4d')).arrayBuffer(), 'WaterBottle.z4d');
+document.getElementById('b2').onclick = async () => showBuffer(await (await fetch('./samples/DamagedHelmet.z4d')).arrayBuffer(), 'DamagedHelmet.z4d');
+document.getElementById('b3').onclick = async () => showBuffer(await (await fetch('./samples/CesiumMilkTruck.z4d')).arrayBuffer(), 'CesiumMilkTruck.z4d');
+document.getElementById('file').onchange = async (e) => {
+  const f = e.target.files[0];
+  if (f) await showBuffer(await f.arrayBuffer(), f.name);
+};
+window.addEventListener('dragover', (e) => e.preventDefault());
+window.addEventListener('drop', async (e) => {
+  e.preventDefault();
+  const f = e.dataTransfer.files[0];
+  if (f) await showBuffer(await f.arrayBuffer(), f.name);
+});
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+(function loop() {
+  requestAnimationFrame(loop);
+  controls.update();
+  renderer.render(scene, camera);
+})();
+</script>
+</body>
+</html>

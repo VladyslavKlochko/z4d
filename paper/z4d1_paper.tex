@@ -1,0 +1,238 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[margin=0.8in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{xcolor}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\title{\textbf{Z4D1: A Zero-WASM 4D Asset Container for Mobile WebAR and an Empirical Post-Mortem of Neural PBR Residual Coding}}
+
+\author{
+  Vladyslav Klochko\\
+  Varna University of Management\\
+  \texttt{vladyslav.klochko@vum.bg}
+}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Delivering multi-epoch architectural models and physically based assets to mobile WebAR browsers involves a cold-start bottleneck that standard glTF~2.0 pipelines rarely account for: WebAssembly geometry and texture decoders add hundreds of kilobytes before the first triangle is parsed, and discrete historical versions of a landmark are stored as independent files even when most faces remain unchanged. We present \textbf{Z4D1} (\texttt{.z4d}), a binary container decoded entirely in JavaScript via native browser streams (\texttt{DecompressionStream} and \texttt{createImageBitmap}) with zero WebAssembly overhead. For multi-epoch landmarks, Z4D1 builds a deterministic I-Frame/P-Frame forest using strict 3-vertex cyclic matching, bit-packed triangle retention masks, 4-byte whole-material swap rules, and shared WebGL2 vertex buffers. For geometry precision, we introduce \emph{RDO-Slide}, an encoder-side welded-quadric tangent-plane quantizer that reduces worst-case out-of-plane wall error by 23--31\% at zero extra bytes and zero format changes, paired with conditional 8-bit octahedral normal streams ($0.13^\circ$--$0.33^\circ$ mean error). On a real 21-model multi-epoch architectural dataset (12.11\,MB raw \texttt{.glb}), Z4D1 reaches 688.0\,KB total mobile cold start (670.6\,KB assets + 17.5\,KB gzipped 4D runtime) compared to 974.0\,KB for official \texttt{@gltf-transform/cli} Draco plus Three.js \texttt{draco\_decoder.wasm} (1.42$\times$ smaller), with 1.1--3.3\,ms zero-fetch epoch switches at 144\,FPS. We also document a strict zero-trust negative result: on blind hold-out photographic PBR assets, learned cross-modal neural residual predictors lost $+30.3\%$ to $+61.5\%$ BD-Rate against fair 3-map ORM-packed WebP while encoding 100$\times$ slower, leading Z4D1 to adopt pure-CPU Euclidean Voronoi UV padding with native WebP instead.
+\end{abstract}
+
+\section{Introduction}
+
+Web-based 3D maps and mobile WebAR experiences operate under tighter cold-start constraints than desktop games. A user opening an outdoor AR landmark over cellular data typically abandons the page if initial rendering takes more than a few seconds. While \texttt{glTF~2.0} paired with Google Draco~\cite{draco} and Basis Universal~\cite{basisu} is the standard delivery stack, two practical overheads accumulate on mobile clients.
+
+First, every WebAssembly decoder must be fetched, compiled, and instantiated before asset parsing starts. In Three.js~0.173.0, \texttt{draco\_decoder.wasm} and its JavaScript wrapper total 336.4\,KB raw (97.5\,KB gzipped). For small-to-medium city packs, the decoder alone rivals several buildings. Writing total cold-start transfer size for $N$ assets as
+\begin{equation}
+  R_{\text{cold}} = S_{\text{runtime}} + \sum_{i=1}^{N} S_{\text{asset},i},
+\end{equation}
+reducing $S_{\text{runtime}}$ directly improves first-frame latency on constrained mobile networks.
+
+Second, historical and architectural WebAR applications frequently display multiple discrete states of the same structure (for example, original construction, later tower additions, and roof or dome re-gilding). Standard \texttt{glTF} morph targets require identical vertex counts and topology, which breaks whenever parts are remodeled. As a result, applications ship separate full copies of every epoch, duplicating both network bytes and GPU vertex buffers.
+
+This report describes \textbf{Z4D1}, a zero-WASM binary container designed around four concrete engineering goals:
+\begin{enumerate}
+  \item Eliminate WebAssembly decoders by relying strictly on native browser \texttt{DecompressionStream}, \texttt{createImageBitmap}, and a compact JavaScript parser (2.29\,KB gzipped standalone single-epoch loader; 17.5\,KB gzipped full 4D WebWorker runtime).
+  \item Compress multi-epoch 3D landmarks with varying topology via an automatic I-Frame/P-Frame forest that shares GPU vertex attributes across epochs.
+  \item Improve architectural surface flatness under 12-bit quantization without increasing compressed file size or altering the decoder.
+  \item Evaluate every compression choice---including neural PBR texture coding---strictly on real serialized disk bytes (\texttt{os.path.getsize}) and windowed perceptual metrics against fair production baselines.
+\end{enumerate}
+
+\section{Related Work}
+
+\paragraph{Mesh Compression.}
+Classic connectivity coders such as Edgebreaker~\cite{rossignac1999} approach 2~bits per triangle on manifold meshes, paired with parallelogram vertex prediction~\cite{touma1998} and Asymmetric Numeral Systems (rANS)~\cite{duda2013}. Google Draco~\cite{draco} combines these methods into a widely deployed C++/WASM codec. For dynamic 3D video, MPEG V-DMC~\cite{vdmc} applies inter-frame coding over uniform base meshes and displacement video tracks, targeting dense 30\,FPS human capture rather than sparse historical architectural editions with heterogeneous topology.
+
+\paragraph{Normal and Quantization Geometry.}
+Octahedral mapping~\cite{meyer2010} projects unit normals onto $[-1,1]^2$ with minimal area distortion and branchless decoding. Quadric error metrics~\cite{garland1997} measure point-to-plane surface deviation for mesh simplification; we repurpose welded shifted-origin quadrics purely to pick optimal integer lattice corners during fixed-depth quantization.
+
+\paragraph{Learned and Classical Texture Compression.}
+Recent neural texture codecs such as Byte-Compressible NTC~\cite{ye2026}, Deformable Beta Splatting~\cite{liu2025}, and Cool-chic~\cite{ladune2026} achieve strong compression at low bitrates or low VRAM footprints. In contrast, browser-native 2D image codecs (WebP/VP8 and AVIF/AV1) benefit from decades of transform/entropy engineering and hardware-accelerated \texttt{createImageBitmap} decoding. Our empirical audit in Section~\ref{sec:negative} directly tests where learned cross-modal PBR residual coding loses to properly packed 3-map ORM WebP.
+
+\section{The Z4D1 Format and Encoding Pipeline}
+
+All multi-byte values in \texttt{.z4d} files are little-endian. A 12-byte header stores the ASCII magic \texttt{"Z4D1"}, \texttt{num\_epochs}, \texttt{num\_mats}, \texttt{num\_geoms}, and \texttt{pos\_bits} (default 12), followed by material records and compressed geometry chunks.
+
+\subsection{Scene-Graph Normalization and Invariants}
+Before encoding any \texttt{.glb}, the encoder walks the full recursive \texttt{glTF~2.0} scene hierarchy from every root node. Local transforms use column-major \texttt{matrix} transposes or explicit Hamilton quaternion matrices $\mathbf{R}(q_x,q_y,q_z,q_w)$ with $\mathbf{M}_{\text{world}} = \mathbf{M}_{\text{parent}}\mathbf{T}\mathbf{R}\mathbf{S}$. Normals transform by $\mathbf{M}_{\text{world},3\times 3}^{-\top}$, and any node with $\det(\mathbf{M}_{\text{world},3\times 3}) < 0$ flips triangle winding $(i_0,i_1,i_2)\mapsto(i_0,i_2,i_1)$ to prevent inside-out mirrored parts.
+
+\subsection{RDO-Slide: Zero-Overhead Tangent-Plane Quantization}
+Standard uniform quantization $\mathbf{q} = \operatorname{round}((\mathbf{p}-\mathbf{o})/h)$ minimizes point-to-point Euclidean error ($D_1$). On tilted architectural walls, however, displacement tangent to a face is visually invisible, whereas displacement perpendicular to the wall creates stepped ridges and seam wobble ($D_2$).
+
+For every vertex position welded across materials (preserving watertight wall-roof seams), we construct its normalized area-weighted quadric matrix
+\begin{equation}
+  \mathbf{Q}_v = \frac{\sum_{f \ni v} A_f \, \mathbf{n}_f \mathbf{n}_f^\top}{\sum_{f \ni v} A_f}.
+\end{equation}
+Let $\tilde{\mathbf{p}}_v = (\mathbf{p}_v - \mathbf{o})/h \in \mathbb{R}^3$ be the continuous lattice coordinate and $\mathcal{N}_8(\tilde{\mathbf{p}}_v) = \{\lfloor\tilde{\mathbf{p}}_v\rfloor, \lceil\tilde{\mathbf{p}}_v\rceil\}^3$ be the eight surrounding integer corners. Walking vertices in breadth-first parallelogram prediction order with predictor $\hat{\mathbf{q}}_{\text{para}}$, \emph{RDO-Slide} selects
+\begin{equation}
+  \mathbf{q}_v^* = \arg\min_{\mathbf{q} \in \mathcal{N}_8(\tilde{\mathbf{p}}_v)} \Big[ (\mathbf{q}-\tilde{\mathbf{p}}_v)^\top \mathbf{Q}_v (\mathbf{q}-\tilde{\mathbf{p}}_v) + \alpha \|\mathbf{q}-\tilde{\mathbf{p}}_v\|_2^2 + \lambda R(\mathbf{q}) \Big],
+\end{equation}
+where $\alpha = 0.015$ prevents unbounded drift along flat interiors and $R(\mathbf{q}) = \sum_{c=0}^{2} \log_2(1 + |q_c - \hat{q}_{\text{para},c}|)$ penalizes entropy cost ($\lambda = 0.03$). Because $\mathbf{q}_v^*$ remains a plain integer on the same 12-bit grid, RDO-Slide requires zero format changes, zero extra bytes, and zero runtime GPU cost.
+
+\subsection{Conditional Octahedral Normals}
+Each geometry chunk checks whether all original vertex normals match their triangle geometric normals within $1.0^\circ$. Purely flat-faceted structures omit the normal stream (\texttt{HAS\_NORMALS = 0}, 0 extra bytes). Any mesh containing smooth curvature sets \texttt{HAS\_NORMALS = 1} and stores 8-bit octahedral normals ($\mathbf{o}(\mathbf{n}) = \operatorname{round}(127 \cdot \operatorname{oct}(\mathbf{n})) \in [-127,127]^2$) as two planar modulo-256 delta streams \texttt{dx}, \texttt{dy}. On curved models this costs roughly 0.26--0.6~bytes per vertex after compression while achieving $0.13^\circ$--$0.33^\circ$ mean angular error.
+
+\subsection{4D I-Frame / P-Frame Forest for Multi-Epoch Landmarks}
+Given epochs $e \in \{0,\dots,E-1\}$ of a landmark on a shared isotropic 12-bit lattice, each candidate parent $p < e$ is matched against $e$ using strict 3-vertex cyclic hashing (rotating each triangle's quantized corners so the lexicographically smallest corner comes first, preserving winding) plus a $\pm 2h$ KD-tree check requiring $\mathbf{n}_e \cdot \mathbf{n}_p > \cos(6^\circ)$.
+
+If the best parent $p^* = \arg\min_{p<e} |\mathcal{A}_{p\to e}|$ leaves at most 55\% unmatched triangles, epoch $e$ is encoded as a P-Frame:
+\begin{equation}
+  \mathcal{M}_e = \operatorname{MatSwap}\!\big(\mathcal{M}_{p^*} \odot \mathbf{k}_e\big) \;\cup\; \mathcal{A}_e,
+\end{equation}
+where $\mathbf{k}_e \in \{0,1\}^{|T_{p^*}|}$ is a bit-packed retention mask, $\operatorname{MatSwap}$ stores 4-byte whole-material remapping rules \texttt{(old\_mat, new\_mat)} (handling re-gilded domes or repainted roofs in 4~bytes) plus sparse overrides, and $\mathcal{A}_e$ stores only genuinely new triangles. Otherwise, epoch $e$ starts a new I-Frame inside the same file. To avoid RDO-Slide shifts breaking P-Frame matches, cyclic matching runs before RDO-Slide and P-Frame retained vertices inherit their parent's exact quantized positions (\emph{I-Frame-Anchor RDO}). At runtime in WebGL2/Three.js, P-Frames reference the parent's GPU \texttt{BufferAttribute} objects directly and rebuild only filtered index buffers in 1.1--3.3\,ms.
+
+\subsection{Pure-CPU Voronoi-Padded ORM-WebP Textures}
+Materials without varying image maps are stored as 18-byte \texttt{MAT\_TYPE\_CONST} records (preserving \texttt{baseColorFactor}, \texttt{roughnessFactor}, \texttt{metalnessFactor}, \texttt{emissiveFactor}, and effective transparency $\alpha_{\text{eff}} = \alpha_{\text{base}}(1 - 0.85\tau_{\text{trans}})$). Textured PBR materials (\texttt{MAT\_TYPE\_ORM\_WEBP}) pack ambient occlusion, roughness, and metalness into a single glTF-compatible ORM map, skip constant maps automatically, cap resolution strictly as $\min(R_{\text{orig}}, R_{\max})$, and pad dead UV gutters using exact Euclidean Voronoi nearest-edge extension (\texttt{distance\_transform\_edt}) with Gaussian smoothing only beyond 6\,px from chart boundaries before WebP encoding.
+
+\section{Experimental Evaluation}
+
+All sizes reported in this section come directly from \texttt{os.path.getsize()} on real serialized files verified with bit-exact disk round-trip decoding. Textured SSIM values use an $11\times 11$ Gaussian window ($\sigma = 1.5$) strictly over valid rasterized UV pixels.
+
+\subsection{21-Model Multi-Epoch Architectural City Pack vs.\ Official Draco}
+We evaluate Dataset~A, a production collection of 21 architectural \texttt{.glb} models totaling 12,114.7\,KB (four multi-epoch landmarks spanning 2--6 historical editions plus eight standalone buildings). Every model is compressed with official \texttt{@gltf-transform/cli draco} at matched quantization (\texttt{--quantize-position 12 --quantize-normal 7 --quantize-texcoord 12}). Runtime overhead is measured directly from Three.js~0.173.0 \texttt{draco\_decoder.wasm} + wrapper (336.4\,KB raw, 97.5\,KB gzipped) versus our full 4D \texttt{Z4D/XRDLoader.js} (69.6\,KB raw, 17.5\,KB gzipped; our minimal single-epoch \texttt{Z4DLoader.js} is 7.13\,KB raw / 2.29\,KB gzipped).
+
+\begin{table}[t]
+\centering
+\caption{Dataset~A (21 real architectural models): serialized disk bytes and mobile WebAR cold-start totals.}
+\label{tab:varna_draco}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Pipeline & Assets (KB) & Runtime (gz) & Cold Start & vs.\ GLB \\
+\midrule
+Raw \texttt{.glb} & 12,114.7 & 0.0 KB & 12,114.7 KB & 1.0$\times$ \\
+Official Draco & 876.4 & 97.5 KB & 974.0 KB & 12.4$\times$ \\
+\textbf{Z4D1 (4D)} & \textbf{670.6} & \textbf{17.5 KB} & \textbf{688.0 KB} & \textbf{17.6$\times$} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Table~\ref{tab:varna_draco} shows that Z4D1 reduces asset storage by 1.31$\times$ over official Draco and total mobile cold-start transfer by \textbf{1.42$\times$} (688.0\,KB vs.\ 974.0\,KB), while cutting decoder transfer by 5.6$\times$. Inside the primary 6-epoch cathedral archive (5,499.2\,KB raw \texttt{.glb}), consecutive P-Frames reuse 77.9\%, 90.9\%, 99.9\%, and 100.0\% of parent triangles, switching epochs in 1.2--3.3\,ms at 144\,FPS in WebGL2 with zero additional network requests and valid client-side \texttt{USDZExporter} output for iOS Quick Look.
+
+\subsection{RDO-Slide Geometry Accuracy}
+Table~\ref{tab:rdoslide} compares uniform cubic rounding ($\mathbb{Z}^3$), Conway--Sloane body-centered cubic ($A_3^*$) lattice quantization at equal density, and \emph{RDO-Slide} on two real buildings from Dataset~A at 12-bit depth using identical Order-0 rANS mesh entropy coding.
+
+\begin{table}[t]
+\centering
+\caption{12-bit geometry error (point-to-plane $D_2$, point-to-point $D_1$) and rANS mesh size on two architectural models.}
+\label{tab:rdoslide}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Model & Quantizer & Mean $D_2$ & Max $D_2$ & $D_1$ & Mesh \\
+ & & (mm) & (mm) & (mm) & (KB) \\
+\midrule
+Cathedral & Cubic $\mathbb{Z}^3$ & 1.024 & 2.890 & 1.867 & 101.00 \\
+(24.3K tris) & BCC $A_3^*$ & 0.951 & 2.482 & \textbf{1.817} & 101.65 \\
+ & RDO-Slide ($\lambda{=}0.03$) & \textbf{0.873} & \textbf{1.983} & 2.322 & \textbf{101.00} \\
+\midrule
+Church & Cubic $\mathbb{Z}^3$ & 1.771 & 4.406 & 3.325 & 19.03 \\
+(4.4K tris) & BCC $A_3^*$ & 1.692 & 4.420 & \textbf{3.273} & 19.18 \\
+ & RDO-Slide ($\lambda{=}0.03$) & \textbf{1.527} & \textbf{3.385} & 3.974 & \textbf{19.03} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+RDO-Slide cuts worst-case out-of-plane wobble (Max~$D_2$) by \textbf{31.4\%} on the Cathedral and \textbf{23.2\%} on the Church at identical compressed byte count (0.00\,KB overhead), trading a slight tangent-plane shift ($D_1$) that is invisible on planar surfaces.
+
+\subsection{Public Khronos CC0 Suite and Blind Independent Test}
+Table~\ref{tab:khronos} reports pure-CPU Z4D1 encoding (\texttt{balanced}, $q{=}76$, max texture $1024^2$, zero PyTorch/CUDA) on six standard Khronos CC0 PBR models plus four completely unseen blind hold-out models tested without any parameter tuning.
+
+\begin{table}[t]
+\centering
+\caption{Public Khronos CC0 models (pure-CPU Z4D1 \texttt{balanced}). Bottom four rows are blind unseen hold-out tests; Draco-only sizes are shown for reference noting that \texttt{gltf-transform draco} leaves PNG textures uncompressed.}
+\label{tab:khronos}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Model & Raw & Draco* & Z4D1 & Alb. & SSIM & Nrm \\
+ & (KB) & (KB) & (KB) & (dB) & 11$\times$11 & Err \\
+\midrule
+WaterBottle & 8,756.5 & --- & 70.4 & 43.56 & 0.985 & $0.85^\circ$ \\
+BoomBox & 10,365.4 & --- & 155.5 & 43.17 & 0.992 & $1.16^\circ$ \\
+BarramundiFish & 12,195.5 & --- & 202.8 & 37.60 & 0.964 & $1.95^\circ$ \\
+Corset & 13,175.2 & --- & 259.4 & 36.89 & 0.937 & $2.16^\circ$ \\
+AntiqueCamera & 17,129.2 & --- & 506.5 & 38.27 & 0.958 & $2.19^\circ$ \\
+DamagedHelmet & 3,685.5 & --- & 347.1 & 36.02 & 0.940 & $1.24^\circ$ \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Blind Unseen Independent Hold-Out Models (4/4 CI PASS, \texttt{bbox\_diff = 0.000000})}} \\
+MetalRoughSpheres & 10,958.4 & \textbf{582.8} & 1,340.1 & 33.62 & 0.975 & $0.33^\circ$ \\
+CesiumMilkTruck & 361.3 & 232.0 & \textbf{107.3} & 42.18 & 0.992 & $0.13^\circ$ \\
+MatVariantsShoe & 7,650.0 & 7,021.5 & \textbf{345.1} & 36.88 & 0.921 & $0.32^\circ$ \\
+IridescenceLamp & 3,988.2 & 3,582.2 & \textbf{221.3} & 47.19 & 0.990 & $0.30^\circ$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+All six initial models encoded on a standard CPU in 14\,s total (1.4--2.9\,s each). On the blind hold-out suite, every model achieved exact triangle conservation, \texttt{bbox\_diff = 0.000000}, and vertex normal error between $0.125^\circ$ and $0.329^\circ$. Importantly, \texttt{MetalRoughSpheres} (501,776 triangles, minimal textures) exposes the honest single-mesh trade-off: Draco's Edgebreaker + context-adaptive rANS compresses pure single-epoch connectivity 2.30$\times$ smaller than Z4D1's simple delta-zlib stream (582.8\,KB vs.\ 1,340.1\,KB). On textured assets (\texttt{CesiumMilkTruck}, \texttt{MaterialsVariantsShoe}, \texttt{IridescenceLamp}), Z4D1 combines geometry and Voronoi-padded ORM-WebP into 107--345\,KB with zero WASM.
+
+\section{Negative Results: Why We Rejected Neural PBR Residuals}
+\label{sec:negative}
+
+During development we tested three learned PBR texture compression architectures targeting WebGPU/WebGL2: (1) compact Chebyshev-KAN decoders with bounded Beta atoms and Tropical material switches on 128$^2$ grids, (2) 7-level sparse integer pyramids inspired by Cool-chic~\cite{ladune2026}, and (3) a hybrid cross-modal predictor $\Phi_{\text{cross}}$ (1.0\,KB INT8 dilated CNN taking decoded WebP Albedo + 3D mesh curvature to predict Normal, Roughness, Metalness, and AO residuals, encoded into 1-map ORM residuals plus a $2048\times 1024$ Dual-Luma grayscale normal residual).
+
+While compact neural grids excelled on stylized decals and low-VRAM live shading (and 3D mesh curvature genuinely improved neural PBR predictions by $+1.8$ to $+5.1$\,dB under ablation), dense photographic noise failed under strict 4-point zero-trust Rate--Distortion testing against fair 3-map ORM-packed WebP ($q \in \{45,65,80,92\}$). Table~\ref{tab:negative} shows real serialized disk BD-Rates on \texttt{DamagedHelmet} and two blind hold-out models (\texttt{BarramundiFish} and \texttt{Corset}).
+
+\begin{table}[t]
+\centering
+\caption{Zero-trust 4-point BD-Rate of neural cross-modal PBR residuals vs.\ fair 3-map ORM-packed WebP (negative = smaller).}
+\label{tab:negative}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Model & Ovr11 BD-Rate & Nrm MAE BD-Rate & SSIM11 BD-Rate \\
+\midrule
+DamagedHelmet & $+61.51\%$ & $-65.66\%$ & $-13.75\%$ \\
+BarramundiFish & $+46.51\%$ & $+458.24\%$ & $+6.43\%$ \\
+Corset & $+30.32\%$ & $+17.97\%$ & $-3.61\%$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Even with Dual-Luma normals winning sharply on \texttt{DamagedHelmet} ($-65.66\%$), overall 11-channel PBR BD-Rate lost by $+30.3\%$ to $+61.5\%$ while requiring $\sim 26$\,s of GPU training per point versus 0.2\,s on CPU for WebP. Conversely, pure-CPU UV-gutter inpainting alone improved \texttt{DamagedHelmet} Albedo SSIM11 BD-Rate by $-13.75\%$ at near-zero compute cost. We therefore discarded neural residuals from Z4D1~v1.0.
+
+In a separate diagnostic on stylized graphics ($512^2$ gradients and sharp logos), pure vector boundary polylines (34 points, 146\,B compressed) outperformed WebP ($q{=}80$, 4,602\,B) by 31.5$\times$, while failing catastrophically on chaotic photographic noise (247.7\,KB vs.\ 104.3\,KB WebP).
+
+\section{Limitations and Future Work}
+
+Z4D1~v1.0 intentionally scopes itself to static and multi-epoch opaque/alpha-blended rigid WebAR assets and leaves four clear directions for future work:
+\begin{itemize}
+  \item \textbf{Pure-JS Edgebreaker Connectivity:} Closing the 2.3$\times$ single-mesh gap seen on 502K-triangle \texttt{MetalRoughSpheres} without adding WebAssembly.
+  \item \textbf{Extended Material Specs:} Native support for \texttt{KHR\_materials\_unlit}, cel/toon shading ramps, full screen-space glass refraction (\texttt{KHR\_materials\_transmission}), and PMREM metallic environment matching in lightweight previewers.
+  \item \textbf{Analytical Primitives \& Vector Decals:} Integrating SVD-based bodies of revolution (cylinders, domes, lenses) and resolution-independent B\'ezier decals for architectural windows and stylized artwork.
+  \item \textbf{Skeletal Animation:} Adding skinning weights and Chebyshev-polynomial quaternion track compression for animated characters.
+\end{itemize}
+
+\section{Conclusion}
+
+By matching compression structure to real mobile WebAR bottlenecks---eliminating WASM runtime overhead, sharing geometry across historical 4D epochs via I-Frame/P-Frame forests, tightening planar walls with zero-cost RDO-Slide quadrics, and honestly dropping neural residual coding where classical Voronoi-padded ORM-WebP wins---Z4D1~v1.0 achieves 1.42$\times$ smaller cold-start payloads than official Google Draco + WASM on a real 21-model city pack while decoding cleanly in pure JavaScript.
+
+\begin{thebibliography}{99}
+\bibitem{draco} Google, ``Draco 3D Data Compression,'' \url{https://google.github.io/draco/}, 2017--2026.
+\bibitem{basisu} Binomial LLC, ``Basis Universal Supercompressed GPU Texture Codec,'' \url{https://github.com/BinomialLLC/basis_universal}, 2019--2026.
+\bibitem{rossignac1999} J.~Rossignac, ``Edgebreaker: Connectivity compression for triangle meshes,'' \emph{IEEE TVCG}, vol.~5, no.~1, pp.~47--61, 1999.
+\bibitem{touma1998} C.~Touma and C.~Gotsman, ``Triangle mesh compression,'' \emph{Graphics Interface}, pp.~26--34, 1998.
+\bibitem{duda2013} J.~Duda, ``Asymmetric numeral systems: entropy coding combining speed of Huffman coding with compression rate of arithmetic coding,'' \emph{arXiv:1311.2540}, 2013.
+\bibitem{meyer2010} Q.~Meyer, J.~S\"u{\ss}muth, G.~Su{\ss}ner, M.~Stamminger, and G.~Greiner, ``On floating-point normal vectors,'' \emph{Computer Graphics Forum (EGSR)}, vol.~29, no.~4, pp.~1405--1409, 2010.
+\bibitem{garland1997} M.~Garland and P.~S.~Heckbert, ``Surface simplification using quadric error metrics,'' \emph{ACM SIGGRAPH}, pp.~209--216, 1997.
+\bibitem{vdmc} MPEG 3DG, ``Video-based Dynamic Mesh Coding (V-DMC),'' ISO/IEC 23090-29, 2024--2026.
+\bibitem{liu2025} R.~Liu et al., ``Deformable Beta Splatting,'' \emph{ACM SIGGRAPH}, 2025.
+\bibitem{ye2026} D.~Ye et al., ``Compressing the Compression: Byte-Compressible Feature Grids for Neural Texture Compression,'' \emph{arXiv}, 2026.
+\bibitem{ladune2026} T.~Ladune et al., ``Cool-chic 5.0,'' Orange Labs, 2026.
+\end{thebibliography}
+
+\end{document}
